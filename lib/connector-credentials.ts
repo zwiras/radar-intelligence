@@ -24,6 +24,13 @@ export const CREDENTIAL_FIELDS: Record<string, CredField[]> = {
   grok: [
     { env: 'XAI_API_KEY', label: 'xAI (Grok) API key', hint: 'from console.x.ai', secret: true },
   ],
+  azure: [
+    { env: 'AZURE_OPENAI_API_KEY', label: 'Azure OpenAI key', hint: 'Azure portal → your Foundry/OpenAI resource → Keys and Endpoint', secret: true },
+    { env: 'AZURE_OPENAI_ENDPOINT', label: 'Resource URL', hint: 'e.g. https://my-resource.openai.azure.com — the model names above are your deployment names', secret: false },
+  ],
+  talkwalker: [
+    { env: 'TALKWALKER_ACCESS_TOKEN', label: 'Talkwalker access token', hint: 'read_only token issued by your Talkwalker Customer Success Manager', secret: true },
+  ],
   reddit: [
     { env: 'REDDIT_CLIENT_ID', label: 'Client ID', hint: 'Reddit app of type "script", the string under the name', secret: true },
     { env: 'REDDIT_CLIENT_SECRET', label: 'Client Secret', hint: 'the app’s "secret" field', secret: true },
@@ -55,6 +62,19 @@ export const CREDENTIAL_FIELDS: Record<string, CredField[]> = {
   ],
   newsapi: [
     { env: 'NEWSAPI_KEY', label: 'API Key', hint: 'newsapi.org', secret: true },
+  ],
+  newsdata: [
+    { env: 'NEWSDATA_API_KEY', label: 'API Key', hint: 'free, from newsdata.io/register (200 credits a day, commercial use allowed)', secret: true },
+  ],
+  podcastindex: [
+    { env: 'PODCASTINDEX_API_KEY', label: 'API Key', hint: 'free, from api.podcastindex.org (sent by email)', secret: true },
+    { env: 'PODCASTINDEX_API_SECRET', label: 'API Secret', hint: 'the secret delivered together with the key', secret: true },
+  ],
+  mcp: [
+    { env: 'RADAR_MCP_TOKEN', label: 'MCP access token', hint: 'protects /api/mcp — generate one from the MCP page', secret: true },
+  ],
+  factcheck: [
+    { env: 'GOOGLE_FACTCHECK_API_KEY', label: 'API Key', hint: 'Google Cloud key with the "Fact Check Tools API" enabled — the YouTube key works too once that API is enabled in its project', secret: true },
   ],
   googleplaces: [
     { env: 'GOOGLE_PLACES_API_KEY', label: 'API Key', hint: 'free-tier key from Google Cloud Console (Places API)', secret: true },

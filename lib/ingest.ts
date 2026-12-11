@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { getDb, setMeta, getMeta } from '@/lib/db';
 import { countryFromDomain, countryFromUrl, toCountryCode } from '@/lib/country-codes';
 import { backfillCountries } from '@/lib/country-backfill';
@@ -8,6 +8,7 @@ import { setTelegramChannels } from '@/lib/connectors/telegram';
 import { setRssFeeds } from '@/lib/connectors/rss';
 import { hydrateConnectorCredentials } from '@/lib/connector-credentials';
 import type { RawMention, ListeningQuery } from '@/lib/connectors/types';
+import { compilePlan, matchesQuery, queriesMatching, validatePlan, type CompiledQuery } from '@/lib/query-plan';
 
 export type SourceStatus = Record<string, {
   ok: boolean; count: number; error?: string; at: string;
@@ -59,10 +60,17 @@ function rawEngagementScore(m: RawMention): number {
 const CONNECTOR_TERM_CAP: Partial<Record<string, number>> = {
   gdelt: 6, reddit: 5, bluesky: 4, mastodon: 4, newsapi: 6,
   arxiv: 3, github: 2, 'sec-edgar': 3, stackexchange: 3, x: 5, tiktok: 5, youtube: 2,
+  // Talkwalker accetta 50 operandi per query: con 40 termini OR resta spazio
+  // per gli AND e i NOT del progetto, e di solito basta una chiamata sola.
+  talkwalker: 40,
 };
 // Fonti su cui è sicuro spezzare in più chiamate per coprire tutti i
 // termini nello stesso ciclo: gratuite, senza quota stretta.
-const BATCH_FULLY: Set<string> = new Set(['googlenews', 'gdelt', 'reddit', 'bluesky', 'mastodon']);
+// Talkwalker è a pagamento ma sta qui lo stesso: la sua query regge tutti i
+// termini in una volta, quindi "spezzare" significa comunque una chiamata sola
+// (10 credits + 1 per risultato) invece di ruotare le parole e vedere ogni
+// ciclo un pezzo diverso del tema.
+const BATCH_FULLY: Set<string> = new Set(['googlenews', 'gdelt', 'reddit', 'bluesky', 'mastodon', 'talkwalker']);
 // Sottoinsieme usato per la ricerca-concorrente: GDELT escluso apposta.
 // Verificato dal vivo che fallisce sempre con 429 su una richiesta ogni
 // entità (una quota giornaliera già stretta, saturata subito da una dozzina
@@ -71,6 +79,35 @@ const BATCH_FULLY: Set<string> = new Set(['googlenews', 'gdelt', 'reddit', 'blue
 // spingeva il tempo totale oltre il limite della funzione serverless (300s).
 // Resta pieno per la query del progetto (BATCH_FULLY), solo qui si toglie.
 const ENTITY_SEARCH_CONNECTORS: Set<string> = new Set(['googlenews', 'reddit', 'bluesky', 'mastodon']);
+
+// ---------------------------------------------------------------------------
+// Budget Talkwalker.
+//
+// Il contratto dà 20.000 credits al mese con un tetto di 1.000 al giorno, e
+// ogni ricerca costa 10 credits più 1 per risultato. Con quei numeri un dito
+// pesante sul pulsante "Aggiorna ora" può bruciare l'allowance di una giornata
+// in pochi minuti: qui si tiene il conto e, esaurito il budget, i progetti
+// Talkwalker saltano l'ingestion invece di spendere.
+//
+// Il conto è una STIMA basata sul listino pubblicato: il saldo vero sta nel
+// contratto, e questo serve solo a non arrivarci sopra per distrazione.
+// ---------------------------------------------------------------------------
+const TALKWALKER_COST_PER_CALL = 10;
+const talkwalkerBudgetKey = () => `talkwalker_credits_${new Date().toISOString().slice(0, 10)}`;
+
+function talkwalkerDailyBudget(): number {
+  const raw = Number(process.env.TALKWALKER_DAILY_CREDITS ?? 1000);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 1000;
+}
+
+async function talkwalkerCreditsSpentToday(): Promise<number> {
+  return (await getMeta<number>(talkwalkerBudgetKey())) ?? 0;
+}
+
+async function addTalkwalkerCredits(spent: number): Promise<void> {
+  if (spent <= 0) return;
+  await setMeta(talkwalkerBudgetKey(), (await talkwalkerCreditsSpentToday()) + spent);
+}
 
 function chunk<T>(arr: T[], size: number): T[][] {
   if (arr.length === 0) return [];
@@ -92,7 +129,25 @@ async function rotateTerms(terms: string[], key: string): Promise<string[]> {
   return [...terms.slice(pos), ...terms.slice(0, pos)];
 }
 
-type Job = { connectorId: string; fetch: () => Promise<RawMention[]>; scope: 'project' | 'entity'; label?: string };
+type Job = {
+  connectorId: string; fetch: () => Promise<RawMention[]>;
+  scope: 'project' | 'entity' | 'query';
+  label?: string;
+  /** Per le query del piano: quale query ha prodotto questi risultati. */
+  query?: CompiledQuery;
+};
+
+// Con un piano d'ascolto le query sono fino a otto. Sulle fonti a quota
+// stretta, otto ricerche per giro moltiplicherebbero le richieste per otto:
+// lì le query si alternano, poche per volta, e nell'arco di qualche giro
+// passano tutte. Le fonti generose le fanno tutte a ogni giro.
+const QUERIES_PER_RUN_ON_TIGHT = 2;
+async function rotateQueries(list: CompiledQuery[], key: string): Promise<CompiledQuery[]> {
+  if (list.length <= QUERIES_PER_RUN_ON_TIGHT) return list;
+  const offset = (await getMeta<number>(key)) ?? 0;
+  await setMeta(key, offset + QUERIES_PER_RUN_ON_TIGHT);
+  return Array.from({ length: QUERIES_PER_RUN_ON_TIGHT }, (_, i) => list[(offset + i) % list.length]);
+}
 
 // Con una ricerca per concorrente, un progetto con una dozzina di entità
 // manda facilmente 40-70 richieste alla stessa manciata di fonti generaliste.
@@ -159,16 +214,29 @@ export async function ingestProject(project: typeof projects.$inferSelect) {
     excludeTerms: project.excludeTerms ?? [],
     languages: project.languages,
     countries: project.countries ?? [],
+    talkwalkerProject: project.talkwalkerProject ?? undefined,
+    talkwalkerTopics: project.talkwalkerTopics ?? [],
   };
   const status: SourceStatus = (await getMeta<SourceStatus>('source_status')) ?? {};
   let inserted = 0;
+
+  // Il piano d'ascolto, se il progetto ne ha uno: sostituisce la query unica
+  // a tre campi e la ricerca separata dei concorrenti.
+  const plan = project.queryPlan ? validatePlan(project.queryPlan).plan : null;
+  const compiled = plan ? compilePlan(plan) : null;
+  // In un progetto Talkwalker il piano è una lente, non una ricerca: la
+  // ricerca resta quella scritta in Talkwalker (e i suoi crediti non si
+  // toccano); il piano serve solo a etichettare i documenti arrivati.
+  const searchPlan = project.mode === 'talkwalker' ? null : compiled;
 
   const lc = (s: string) => s.toLowerCase();
   // Filtro booleano centralizzato: AND e NOT valgono per tutte le fonti, anche
   // quelle la cui API non supporta gli operatori. `scope` decide se il
   // vincolo AND del progetto si applica: non ha senso per una ricerca fatta
   // sulle keyword di un concorrente, non del tema del progetto.
-  const matchesBoolean = (m: RawMention, scope: Job['scope']) => {
+  const matchesBoolean = (m: RawMention, scope: Job['scope'], query?: CompiledQuery) => {
+    // Le query del piano hanno la loro regola, la stessa usata per etichettare.
+    if (scope === 'query' && query) return matchesQuery(query, `${m.title ?? ''} ${m.content}`);
     const text = lc(`${m.title ?? ''} ${m.content}`);
     if (scope === 'project' && q.allTerms.length && !q.allTerms.every((t) => text.includes(lc(t)))) return false;
     if (q.excludeTerms.some((t) => text.includes(lc(t)))) return false;
@@ -179,12 +247,54 @@ export async function ingestProject(project: typeof projects.$inferSelect) {
   setRssFeeds(project.rssFeeds ?? []);
   // Carica le chiavi API inserite dall'utente prima di decidere quali fonti sono attive.
   await hydrateConnectorCredentials();
-  const enabled = CONNECTORS.filter((c) => c.enabled());
+  // Un progetto 'talkwalker' interroga SOLO Talkwalker; tutti gli altri non lo
+  // toccano mai. Le due regole sono la stessa cosa vista dai due lati: i
+  // credits del contratto aziendale si spendono dove l'utente ha deciso.
+  let enabled = CONNECTORS
+    .filter((c) => c.enabled())
+    .filter((c) => (project.mode === 'talkwalker' ? c.id === 'talkwalker' : c.id !== 'talkwalker'));
+
+  if (project.mode === 'talkwalker') {
+    const budget = talkwalkerDailyBudget();
+    const spent = await talkwalkerCreditsSpentToday();
+    if (budget > 0 && spent >= budget) {
+      console.log(`[ingest] Talkwalker: budget del giorno esaurito (${spent}/${budget} credits stimati), ingestion saltata`);
+      enabled = [];
+      status.talkwalker = {
+        ok: false, count: 0,
+        error: `Budget Talkwalker del giorno esaurito: ~${spent} credits su ${budget}. Riprende domani, oppure alza TALKWALKER_DAILY_CREDITS.`,
+        at: new Date().toISOString(), lastOkAt: status.talkwalker?.lastOkAt,
+      };
+      await setMeta('source_status', status);
+    }
+  }
 
   const entities = await db.select().from(benchmarkEntities).where(eq(benchmarkEntities.projectId, project.id));
 
   const jobs: Job[] = [];
-  for (const c of enabled) {
+  if (searchPlan) {
+    for (const c of enabled) {
+      // Tutte le query a ogni giro solo sulle fonti veloci e generose. GDELT
+      // no, anche se regge una query unica per intero: risponde 429 a una
+      // raffica e ogni tentativo aspetta fino a 45 secondi — con otto query
+      // la raccolta di un solo progetto superava da sola il minuto e mezzo.
+      const queries = BATCH_FULLY.has(c.id) && c.id !== 'gdelt'
+        ? searchPlan
+        : await rotateQueries(searchPlan, `ingest_query_rotation_${project.id}_${c.id}`);
+      for (const cq of queries) {
+        const base: ListeningQuery = { ...q, anyTerms: cq.anchor, allTerms: [], excludeTerms: cq.exclude, groups: cq.groups };
+        if (BATCH_FULLY.has(c.id)) {
+          for (const batch of chunk(cq.anchor, CONNECTOR_TERM_CAP[c.id] ?? Infinity)) {
+            jobs.push({ connectorId: c.id, scope: 'query', label: cq.name, query: cq, fetch: () => c.fetchMentions({ ...base, anyTerms: batch }) });
+          }
+        } else {
+          const rotated = await rotateTerms(cq.anchor, `ingest_rotation_project_${project.id}_${c.id}_${cq.id}`);
+          jobs.push({ connectorId: c.id, scope: 'query', label: cq.name, query: cq, fetch: () => c.fetchMentions({ ...base, anyTerms: rotated }) });
+        }
+      }
+    }
+  }
+  for (const c of searchPlan ? [] : enabled) {
     if (BATCH_FULLY.has(c.id)) {
       // Copertura piena nello stesso ciclo: un blocco di termini per chiamata.
       for (const batch of chunk(q.anyTerms, CONNECTOR_TERM_CAP[c.id] ?? Infinity)) {
@@ -196,7 +306,8 @@ export async function ingestProject(project: typeof projects.$inferSelect) {
       jobs.push({ connectorId: c.id, scope: 'project', fetch: () => c.fetchMentions({ ...q, anyTerms: rotated }) });
     }
   }
-  for (const entity of entities) {
+  // Con un piano, i concorrenti sono query come le altre: nessuna ricerca doppia.
+  for (const entity of searchPlan ? [] : entities) {
     if (entity.keywords.length === 0) continue;
     for (const c of enabled) {
       if (!ENTITY_SEARCH_CONNECTORS.has(c.id)) continue; // niente ricerca-concorrente su GDELT, quota stretta o a pagamento
@@ -223,7 +334,7 @@ export async function ingestProject(project: typeof projects.$inferSelect) {
       continue;
     }
     const now = Date.now();
-    const afterBoolean = r.mentions.filter((m) => matchesBoolean(m, job.scope));
+    const afterBoolean = r.mentions.filter((m) => matchesBoolean(m, job.scope, job.query));
     const afterDate = afterBoolean
       // Scarta date invalide o future (feed a volte sballati) e più vecchie di 90 giorni
       .filter((m) => !Number.isNaN(m.publishedAt.getTime())
@@ -257,23 +368,65 @@ export async function ingestProject(project: typeof projects.$inferSelect) {
         engagement: m.engagement,
         engagementScore: rawEngagementScore(m),
         reach: m.reach,
+        // Tutte le query del piano che la menzione soddisfa, non solo quella
+        // che l'ha trovata: un articolo su "X e la protesta" è anche un
+        // articolo su X.
+        queryIds: compiled ? queriesMatching(compiled, `${m.title ?? ''} ${m.content}`) : [],
       }));
     let count = 0;
     // Inserimento a blocchi con dedup sull'indice UNIQUE (project, source, external_id) —
     // dedup naturale anche fra la ricerca del progetto e quella di un concorrente,
     // se lo stesso articolo viene trovato da entrambe.
-    for (let j = 0; j < rows.length; j += 100) {
-      const chunk = rows.slice(j, j + 100);
-      if (chunk.length === 0) continue;
-      const res = await db.insert(mentions).values(chunk).onConflictDoNothing().returning({ id: mentions.id });
-      count += res.length;
+    // La stessa fonte può restituire due volte lo stesso contenuto nella
+    // stessa risposta: in un blocco con ON CONFLICT DO UPDATE è un errore
+    // ("cannot affect row a second time"), verificato dal vivo. Si fondono
+    // prima, unendo le etichette.
+    const unique = new Map<string, (typeof rows)[number]>();
+    for (const r of rows) {
+      const key = `${r.source}|${r.externalId}`;
+      const prev = unique.get(key);
+      unique.set(key, prev ? { ...prev, queryIds: [...new Set([...prev.queryIds, ...r.queryIds])] } : r);
     }
-    if (rows.length > 0 && count !== rows.length) {
+    const deduped = [...unique.values()];
+    for (let j = 0; j < deduped.length; j += 100) {
+      const chunk = deduped.slice(j, j + 100);
+      if (chunk.length === 0) continue;
+      if (compiled) {
+        // Una menzione già in archivio può essere trovata da una query nuova:
+        // le sue etichette si uniscono invece di restare quelle di allora.
+        // xmax = 0 distingue le righe inserite da quelle aggiornate.
+        const res = await db.insert(mentions).values(chunk)
+          .onConflictDoUpdate({
+            target: [mentions.projectId, mentions.source, mentions.externalId],
+            set: {
+              queryIds: sql`(select coalesce(jsonb_agg(distinct x), '[]'::jsonb) from jsonb_array_elements(${mentions.queryIds} || excluded.query_ids) as x)`,
+            },
+          })
+          .returning({ inserted: sql<boolean>`(xmax = 0)` });
+        count += res.filter((x) => x.inserted).length;
+      } else {
+        const res = await db.insert(mentions).values(chunk).onConflictDoNothing().returning({ id: mentions.id });
+        count += res.length;
+      }
+    }
+    if (deduped.length > 0 && count !== deduped.length) {
       const lbl = `${job.connectorId}/${job.scope}${job.label ? ` "${job.label}"` : ''}`;
-      console.log(`[ingest] ${lbl}: ${rows.length} valide → ${count} inserite (${rows.length - count} già in archivio)`);
+      console.log(`[ingest] ${lbl}: ${deduped.length} valide → ${count} inserite (${deduped.length - count} già in archivio)`);
     }
     inserted += count;
     agg.set(job.connectorId, { ok: true, count: prevAgg.count + count });
+  }
+
+  // Costo stimato del giro Talkwalker: 10 credits a chiamata più 1 per
+  // risultato ricevuto (non per mention inserita: si paga anche il duplicato).
+  const talkwalkerJobs = results.filter((r) => r.job.connectorId === 'talkwalker');
+  if (talkwalkerJobs.length) {
+    const spent = talkwalkerJobs.reduce(
+      (tot, r) => tot + TALKWALKER_COST_PER_CALL + (r.error === undefined ? r.mentions.length : 0),
+      0,
+    );
+    await addTalkwalkerCredits(spent);
+    console.log(`[ingest] Talkwalker: ~${spent} credits spesi in questo giro (${await talkwalkerCreditsSpentToday()}/${talkwalkerDailyBudget()} oggi)`);
   }
 
   const nowIso = new Date().toISOString();

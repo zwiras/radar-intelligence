@@ -3,7 +3,7 @@ import {
   Star, Bell, FileText, Settings, MessageSquareText, GitBranch,
   Diff, PenLine, MonitorPlay, Network, History, LayoutGrid, Lightbulb,
   MessageSquareQuote, Euro, Award, Trophy, FileClock, BookOpen, LineChart,
-  UserRound, Shapes, UploadCloud,
+  UserRound, Shapes, UploadCloud, Gauge, SearchCheck, FlaskConical, Podcast, PlugZap, Blocks,
 } from 'lucide-react';
 
 // ---------------------------------------------------------------------------
@@ -51,6 +51,7 @@ export const NAV: NavItem[] = [
   { href: '/insights', label: 'Explore insights', key: 'nav.insights', icon: LayoutGrid, primary: true, also: ['charts', 'galaxy', 'map', 'emotions', 'flow'] },
   { href: '/audience', label: 'Audience', key: 'nav.audience', icon: Users, also: ['authors', 'communities'] },
   { href: '/benchmark', label: 'Benchmark', key: 'nav.benchmark', icon: BarChart3, also: ['competitors', 'share of voice', 'sov', 'trends'] },
+  { href: '/kpi', label: 'KPIs & reliability', key: 'nav.kpi', icon: Gauge, also: ['kpi', 'nss', 'net sentiment', 'soe', 'share of engagement', 'engagement rate', 'affidabilità', 'reliability', 'formule', 'glossario', 'analisi critica'] },
   { href: '/content', label: 'Top content', key: 'nav.content', icon: Star, also: ['best posts', 'quality'] },
   { href: '/emv', label: 'Media value', key: 'nav.emv', icon: Euro, also: ['emv', 'earned'] },
   { href: '/measures', label: 'Measures & people', key: 'nav.measures', icon: LineChart, also: ['people', 'personal branding', 'followers', 'metrics', 'spreadsheet'] },
@@ -58,6 +59,7 @@ export const NAV: NavItem[] = [
 
   { section: 'Interpret', key: 'nav.interpret' },
   { href: '/pov', label: 'Point of View', key: 'nav.pov', icon: Lightbulb, also: ['thesis', 'pov'] },
+  { href: '/riscontri', label: 'Facts & checks', key: 'nav.facts', icon: SearchCheck, also: ['fact check', 'verifiche', 'bufale', 'disinformazione', 'studi clinici', 'clinical trials', 'evidenze', 'podcast', 'riscontri', 'hype'] },
   { href: '/story', label: 'Story & stakeholders', key: 'nav.story', icon: GitBranch, also: ['narratives', 'timeline', 'stakeholders', 'messages', 'pull-through'] },
   { href: '/ask', label: 'Ask the data', key: 'nav.ask', icon: MessageSquareText, also: ['question', 'chat'] },
 
@@ -69,7 +71,9 @@ export const NAV: NavItem[] = [
 
   { section: 'Setup', key: 'nav.setup' },
   { href: '/settings', label: 'Projects', key: 'nav.settings', icon: Settings, also: ['sources', 'keys', 'budget', 'delete'] },
+  { href: '/query', label: 'Queries', key: 'nav.query', icon: Blocks, also: ['query', 'keywords', 'parole chiave', 'booleana', 'boolean', 'competitor', 'mattoncini', 'ricerca'] },
   { href: '/import', label: 'Import a file', key: 'nav.import', icon: UploadCloud, also: ['excel', 'csv', 'upload', 'sheet'] },
+  { href: '/mcp', label: 'MCP', key: 'nav.mcp', icon: PlugZap, also: ['claude', 'copilot', 'model context protocol', 'token', 'prompt', 'libreria', 'agent'] },
 
   { section: '', key: '' },
   { section: 'Beyond mentions', key: 'nav.beyondSection' },
@@ -93,6 +97,9 @@ export const NAV_TABS: NavLink[] = [
   { href: '/stakeholders', label: 'Stakeholder map', key: 'nav.stakeholders', icon: Network },
   { href: '/messages', label: 'Message pull-through', key: 'nav.messages', icon: MessageSquareQuote },
   { href: '/people', label: 'People', key: 'nav.people', icon: UserRound },
+  { href: '/verifiche', label: 'Fact checks', key: 'nav.factchecks', icon: SearchCheck, also: ['fact check', 'bufale', 'debunk'] },
+  { href: '/evidenze', label: 'Clinical trials', key: 'nav.trials', icon: FlaskConical, also: ['clinicaltrials', 'studi clinici', 'farmaci'] },
+  { href: '/podcast', label: 'Podcasts', key: 'nav.podcasts', icon: Podcast, also: ['audio', 'episodi'] },
 ];
 
 /** Tutto ciò che la ricerca rapida può aprire. */
